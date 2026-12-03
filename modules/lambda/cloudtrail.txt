@@ -1,0 +1,52 @@
+import boto3
+import json
+import os
+import gzip
+import base64
+
+firehose_client = boto3.client('firehose')
+
+def lambda_handler(event, context):
+    print("🔥 Lambda 호출됨")
+
+    try:
+        # Base64 디코딩 + gzip 해제
+        compressed_payload = base64.b64decode(event['awslogs']['data'])
+        decompressed_payload = gzip.decompress(compressed_payload)
+        payload = json.loads(decompressed_payload)
+
+        for log_event in payload['logEvents']:
+            message = json.loads(log_event['message'])
+
+            # 필요한 필드만 추출
+            transformed_payload = {
+                "eventTime": message.get("eventTime"),
+                "eventSource": message.get("eventSource"),
+                "eventName": message.get("eventName"),
+                "userIdentity.type": message.get("userIdentity", {}).get("type"),
+                "userIdentity.invokedBy": message.get("userIdentity", {}).get("invokedBy"),
+                "sourceIPAddress": message.get("sourceIPAddress"),
+                "requestParameters.roleArn": message.get("requestParameters", {}).get("roleArn"),
+                "readOnly": message.get("readOnly"),
+                "resources": [
+                    resource.get("ARN")
+                    for resource in message.get("resources", [])
+                    if "ARN" in resource
+                ]
+            }
+
+            # Firehose로 전송
+            response = firehose_client.put_record(
+                DeliveryStreamName=os.environ['FIREHOSE_STREAM_NAME'],
+                Record={'Data': json.dumps(transformed_payload) + '\n'}
+            )
+            print(f"🔥 Firehose 응답: {response}")
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps('성공적으로 Firehose로 전송 완료')
+        }
+
+    except Exception as e:
+        print(f"🔥 에러 발생: {str(e)}")
+        raise e
