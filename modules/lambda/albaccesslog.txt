@@ -1,0 +1,84 @@
+import json
+import boto3
+import gzip
+import os
+from urllib.parse import unquote_plus
+from typing import Dict, Any
+from io import BytesIO
+
+s3 = boto3.client("s3")
+firehose = boto3.client("firehose")
+FIREHOSE_STREAM = os.environ["FIREHOSE_STREAM"]
+
+def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, str]:
+    print(f"📥 Lambda 이벤트 수신: {json.dumps(event)}")
+
+    for record in event["Records"]:
+        bucket = record["s3"]["bucket"]["name"]
+        key = unquote_plus(record["s3"]["object"]["key"])
+        print(f"📦 대상 S3 키: {key}")
+
+        if not key.endswith(".log.gz"):
+            print(f"무시된 파일: {key}")
+            continue
+
+        try:
+            response = s3.get_object(Bucket=bucket, Key=key)
+            print("📥 S3 객체 다운로드 완료")
+
+            with gzip.GzipFile(fileobj=response["Body"]) as gz_file:
+                print("🧨 압축 해제 시작")
+                for line_num, line in enumerate(gz_file):
+                    log_line = line.decode("utf-8").strip()
+                    print(f"📄 [라인 {line_num+1}] {log_line}")
+
+                    parsed = parse_alb_log(log_line)
+                    if parsed:
+                        firehose.put_record(
+                            DeliveryStreamName=FIREHOSE_STREAM,
+                            Record={"Data": json.dumps(parsed) + "\n"}
+                        )
+                        print(f"🚀 Firehose 전송 완료: {parsed}")
+                    else:
+                        print(f"⚠️ 파싱 실패, 건너뜀: {log_line}")
+
+        except Exception as e:
+            print(f"🔥 전체 처리 실패: {e}")
+
+    return {"status": "success"}
+
+def parse_alb_log(log_line: str) -> Dict[str, Any]:
+    try:
+        parts = log_line.split(" ")
+
+        return {
+            "type": parts[0],
+            "timestamp": parts[1],
+            "elb": parts[2],
+            "client_ip": parts[3].split(":")[0],
+            "target_ip": parts[4].split(":")[0],
+            "request_processing_time": safe_float(parts[5]),
+            "target_processing_time": safe_float(parts[6]),
+            "response_processing_time": safe_float(parts[7]),
+            "elb_status_code": safe_int(parts[8]),
+            "target_status_code": safe_int(parts[9]),
+            "received_bytes": safe_int(parts[10]),
+            "sent_bytes": safe_int(parts[11]),
+            "request": " ".join(parts[12:15]) if len(parts) > 14 else "",
+        }
+
+    except Exception as e:
+        print(f"⚠️ 텍스트 파싱 실패: {e} → 원본: {log_line}")
+        return None
+
+def safe_int(val: str) -> int:
+    try:
+        return int(val)
+    except:
+        return 0
+
+def safe_float(val: str) -> float:
+    try:
+        return float(val)
+    except:
+        return 0.0
